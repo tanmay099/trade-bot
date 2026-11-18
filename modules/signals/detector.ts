@@ -35,20 +35,26 @@ export function detectSignal(
   const { boxHigh, boxLow } = boxData;
   const { close, open } = lastCandle;
   
-  // BULL: Market breaks above upper boundary with GREEN candle
-  if (close > (boxHigh + config.boxBreakMargin) && close > open) {
+  // BULL: candle crosses the upper boundary - opens at/below boxHigh, closes above it
+  if (open <= boxHigh && close > (boxHigh + config.boxBreakMargin)) {
     console.info(
-      `🟢 BULL signal: close=${close.toFixed(2)} > boxHigh=${boxHigh.toFixed(2)} AND close > open (GREEN candle)`
+      `🟢 BULL signal: open=${open.toFixed(2)} <= boxHigh=${boxHigh.toFixed(2)} < close=${close.toFixed(2)} (candle crossed box high)`
     );
     return 'BULL';
   }
   
-  // BEAR: Market breaks below lower boundary with RED candle
-  if (close < (boxLow - config.boxBreakMargin) && close < open) {
+  // BEAR: candle crosses the lower boundary - opens at/above boxLow, closes below it
+  if (open >= boxLow && close < (boxLow - config.boxBreakMargin)) {
     console.info(
-      `🔴 BEAR signal: close=${close.toFixed(2)} < boxLow=${boxLow.toFixed(2)} AND close < open (RED candle)`
+      `🔴 BEAR signal: open=${open.toFixed(2)} >= boxLow=${boxLow.toFixed(2)} > close=${close.toFixed(2)} (candle crossed box low)`
     );
     return 'BEAR';
+  }
+  
+  if (close > boxHigh || close < boxLow) {
+    console.info(
+      `⚪ Close ${close.toFixed(2)} outside box but candle opened outside too (open=${open.toFixed(2)}) - not a boundary cross: NO TRADE`
+    );
   }
   
   // Within box range - NO TRADE
@@ -358,6 +364,51 @@ export function validateFreshBreakout(
   return {
     isValid: false,
     reason: `Stale breakout - price already broke ${signal === 'BULL' ? 'above' : 'below'} box at ${breakoutTime} and never returned`
+  };
+}
+
+/**
+ * Validates a re-entry after a LOSING trade.
+ * Price must have come back inside the box after the losing trade exited:
+ * at least one candle that closed after the exit time must close inside
+ * [boxLow, boxHigh] before the current breakout candle. Direction of the new
+ * breakout does not matter. If price never returned to the box, no re-entry.
+ */
+export function validateReEntryAfterLoss(
+  lastCandle: Candle,
+  previousCandles: Candle[],
+  boxData: BoxData,
+  lastExitTime: Date,
+  candleIntervalMs: number
+): { isValid: boolean; reason: string } {
+  const { boxHigh, boxLow } = boxData;
+
+  if (boxHigh == null || boxLow == null) {
+    return { isValid: false, reason: 'Box data incomplete' };
+  }
+
+  const returnCandle = previousCandles.find(
+    c =>
+      c.date.getTime() + candleIntervalMs > lastExitTime.getTime() &&
+      c.date < lastCandle.date &&
+      c.close >= boxLow &&
+      c.close <= boxHigh
+  );
+
+  if (!returnCandle) {
+    return {
+      isValid: false,
+      reason:
+        `Price has not closed back inside box [${boxLow.toFixed(2)}, ${boxHigh.toFixed(2)}] ` +
+        `since exit at ${lastExitTime.toTimeString().slice(0, 8)}`
+    };
+  }
+
+  return {
+    isValid: true,
+    reason:
+      `Price returned to box at ${returnCandle.date.toTimeString().slice(0, 8)} ` +
+      `(close=${returnCandle.close.toFixed(2)}) and is breaking out again`
   };
 }
 

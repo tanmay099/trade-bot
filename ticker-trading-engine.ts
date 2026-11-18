@@ -23,8 +23,8 @@ import {
 } from './modules/box/calculator';
 import {
   detectSignal,
-  validateReEntry,
   validateFreshBreakout,
+  validateReEntryAfterLoss,
   parseCandles,
   getRecentCandles,
   SignalType,
@@ -58,6 +58,13 @@ import {
   MonitorConfig,
   isMarketClosed
 } from './modules/monitor/ticker-position-monitor';
+
+// A candle whose first tick arrives later than this has an unreliable open
+const CANDLE_LATE_START_TOLERANCE_MS = 10_000;
+// Timer fallback fires this long after a candle boundary
+const CANDLE_CLOSE_GRACE_MS = 1_000;
+// Wait this long after BOX_END before fetching the box so Kite has finalised the last box candle
+const BOX_FETCH_DELAY_MS = 5_000;
 
 export interface TradingConfig {
   // Instrument settings
@@ -114,6 +121,7 @@ interface TickerEngineState {
     low: number;
     close: number;
     startTime: Date;
+    partial: boolean;   // true if the true open of this candle is unknown
   } | null;
   lastCandleProcessed: string | null;
 }
@@ -350,49 +358,11 @@ export class TickerTradingEngine extends EventEmitter {
     const now = new Date();
     const candleStart = this.getCandleStartTime(now);
 
-    if (!this.state.currentCandle || 
-        this.state.currentCandle.startTime.getTime() !== candleStart.getTime()) {
-      // New candle started
-      if (this.state.currentCandle) {
-        const completedCandle: Candle = {
-          date: this.state.currentCandle.startTime,
-          open: this.state.currentCandle.open,
-          high: this.state.currentCandle.high,
-          low: this.state.currentCandle.low,
-          close: this.state.currentCandle.close
-        };
-        
-        // Check if this candle already exists in history (from historical API)
-        const existingIndex = this.candleHistory.findIndex(
-          c => c.date.getTime() === completedCandle.date.getTime()
-        );
-        
-        if (existingIndex >= 0) {
-          // Replace with ticker-built candle (more accurate)
-          this.candleHistory[existingIndex] = completedCandle;
-          console.info(`🔄 Updated historical candle at ${completedCandle.date.toTimeString().slice(0, 8)}`);
-        } else {
-          // Add new candle
-          this.candleHistory.push(completedCandle);
-        }
+    // Close the previous candle first if its interval has ended
+    this.closeCurrentCandleIfDone(now);
 
-        // Keep only last 300 candles (covers full trading day)
-        if (this.candleHistory.length > 300) {
-          this.candleHistory.shift();
-        }
-
-        // Process completed candle
-        this.onCandleComplete(this.state.currentCandle);
-      }
-
-      // Start new candle
-      this.state.currentCandle = {
-        open: tick.last_price,
-        high: tick.last_price,
-        low: tick.last_price,
-        close: tick.last_price,
-        startTime: candleStart
-      };
+    if (!this.state.currentCandle) {
+      this.startNewCandle(tick.last_price, candleStart, now);
     } else {
       // Update current candle
       const candle = this.state.currentCandle;
@@ -400,6 +370,94 @@ export class TickerTradingEngine extends EventEmitter {
       candle.low = Math.min(candle.low, tick.last_price);
       candle.close = tick.last_price;
     }
+  }
+
+  /**
+   * Starts a candle from its first tick. If that tick arrived well after the
+   * candle began (engine start, reconnect), the tick price is not the real
+   * open, so seed open/high/low from Kite's historical candle when we have it;
+   * otherwise mark the candle partial so it is never used as a signal.
+   */
+  private startNewCandle(price: number, candleStart: Date, now: Date): void {
+    const lateMs = now.getTime() - candleStart.getTime();
+    const candle = {
+      open: price,
+      high: price,
+      low: price,
+      close: price,
+      startTime: candleStart,
+      partial: false
+    };
+
+    if (lateMs > CANDLE_LATE_START_TOLERANCE_MS) {
+      const hist = this.candleHistory.find(c => c.date.getTime() === candleStart.getTime());
+      if (hist) {
+        candle.open = hist.open;
+        candle.high = Math.max(hist.high, price);
+        candle.low = Math.min(hist.low, price);
+        console.info(
+          `🧩 Candle ${candleStart.toTimeString().slice(0, 8)} joined ${Math.round(lateMs / 1000)}s late - ` +
+          `seeded open=${hist.open.toFixed(2)} from historical data`
+        );
+      } else {
+        candle.partial = true;
+        console.info(
+          `⚠️  Candle ${candleStart.toTimeString().slice(0, 8)} joined ${Math.round(lateMs / 1000)}s late ` +
+          `with no historical data - it will not be used for signals`
+        );
+      }
+    }
+
+    this.state.currentCandle = candle;
+  }
+
+  /**
+   * Single place where a candle is closed. Called from both the tick path and
+   * the timer; it only closes a candle whose interval has fully ended, so the
+   * two paths can never close a candle that is still forming.
+   */
+  private closeCurrentCandleIfDone(now: Date): void {
+    const candle = this.state.currentCandle;
+    if (!candle) return;
+
+    const currentStart = this.getCandleStartTime(now);
+    if (candle.startTime.getTime() >= currentStart.getTime()) return; // still forming
+
+    this.state.currentCandle = null;
+
+    const completedCandle: Candle = {
+      date: candle.startTime,
+      open: candle.open,
+      high: candle.high,
+      low: candle.low,
+      close: candle.close
+    };
+
+    // Check if this candle already exists in history (from historical API)
+    const existingIndex = this.candleHistory.findIndex(
+      c => c.date.getTime() === completedCandle.date.getTime()
+    );
+
+    if (existingIndex >= 0) {
+      if (!candle.partial) {
+        // Replace with ticker-built candle (more accurate)
+        this.candleHistory[existingIndex] = completedCandle;
+      }
+    } else {
+      this.candleHistory.push(completedCandle);
+    }
+
+    // Keep only last 300 candles (covers full trading day)
+    if (this.candleHistory.length > 300) {
+      this.candleHistory.shift();
+    }
+
+    if (candle.partial) {
+      console.info(`⏭️  Skipping partial candle ${candle.startTime.toTimeString().slice(0, 8)} (true open unknown)`);
+      return;
+    }
+
+    this.onCandleComplete(candle);
   }
 
   /**
@@ -482,6 +540,11 @@ export class TickerTradingEngine extends EventEmitter {
       return;
     }
 
+    // Candles that form the box can never be breakout signals
+    if (candle.startTime.toTimeString().slice(0, 5) < this.config.boxEnd) {
+      return;
+    }
+
     // Create candle object for signal detection
     const lastCandle: Candle = {
       date: candle.startTime,
@@ -518,28 +581,25 @@ export class TickerTradingEngine extends EventEmitter {
    * Start candle aggregation timer
    */
   private startCandleAggregation(): void {
-    // Calculate time until next candle
-    const now = new Date();
-    const currentCandleStart = this.getCandleStartTime(now);
-    const nextCandleStart = new Date(currentCandleStart.getTime() + this.candleIntervalMs);
-    const msUntilNextCandle = nextCandleStart.getTime() - now.getTime();
+    const scheduleNext = () => {
+      const now = new Date();
+      const nextCandleStart = this.getCandleStartTime(now).getTime() + this.candleIntervalMs;
+      const delay = nextCandleStart - now.getTime() + CANDLE_CLOSE_GRACE_MS;
 
+      this.candleTimer = setTimeout(() => {
+        // Fallback for when no tick arrives right after the boundary;
+        // usually the tick path has already closed the candle
+        this.closeCurrentCandleIfDone(new Date());
+        if (this.isRunning) scheduleNext();
+      }, delay);
+    };
+
+    const now = new Date();
+    const msUntilNextCandle =
+      this.getCandleStartTime(now).getTime() + this.candleIntervalMs - now.getTime();
     console.info(`⏰ Next candle in ${Math.round(msUntilNextCandle / 1000)}s`);
 
-    // Set timer for candle completion
-    this.candleTimer = setTimeout(() => {
-      // Process current candle if exists
-      if (this.state.currentCandle) {
-        this.onCandleComplete(this.state.currentCandle);
-      }
-
-      // Setup recurring timer
-      this.candleTimer = setInterval(() => {
-        if (this.state.currentCandle) {
-          this.onCandleComplete(this.state.currentCandle);
-        }
-      }, this.candleIntervalMs);
-    }, msUntilNextCandle);
+    scheduleNext();
   }
 
   /**
@@ -551,6 +611,14 @@ export class TickerTradingEngine extends EventEmitter {
 
     if ((!this.boxData || this.boxData.date !== todayStr) && nowTimeStr >= this.config.boxEnd) {
       const token = Number(idxRow['instrument_token']);
+
+      const [beH, beM] = this.config.boxEnd.split(':').map(Number);
+      const boxEndAt = new Date(now);
+      boxEndAt.setHours(beH ?? 9, beM ?? 30, 0, 0);
+      const waitMs = boxEndAt.getTime() + BOX_FETCH_DELAY_MS - now.getTime();
+      if (waitMs > 0) {
+        await new Promise<void>(r => setTimeout(r, waitMs));
+      }
 
       const boxConfig: BoxConfig = {
         boxStart: this.config.boxStart,
@@ -595,6 +663,12 @@ export class TickerTradingEngine extends EventEmitter {
       currentTradeFile: this.config.currentTradeFile
     };
 
+    // No new entries at or after market close time, however late the engine started
+    if (isMarketClosed(this.config.marketCloseTime)) {
+      console.info(`🛑 Past ${this.config.marketCloseTime} - no new entries`);
+      return false;
+    }
+
     // Check if there's already an active trade
     const currentTrade = loadCurrentTrade(tradeConfig.currentTradeFile);
     if (currentTrade && currentTrade.status === 'OPEN') {
@@ -618,27 +692,44 @@ export class TickerTradingEngine extends EventEmitter {
       // RE-ENTRY: There were previous trades today
       const lastClosedTrade = todayTrades[todayTrades.length - 1];
       if (lastClosedTrade) {
+        const lastPnl = lastClosedTrade.pnl ?? 0;
         console.info(
-          `📋 Previous trade today: ${lastClosedTrade.tradingsymbol} (${lastClosedTrade.signal}) | Exit: ${lastClosedTrade.exitReason ?? 'unknown'}`
+          `📋 Previous trade today: ${lastClosedTrade.tradingsymbol} (${lastClosedTrade.signal}) | ` +
+          `Exit: ${lastClosedTrade.exitReason ?? 'unknown'} | P/L: ${lastPnl.toFixed(2)}`
         );
 
-        const lastExitTime = lastClosedTrade.exitTime
-          ? this.parseExitTime(todayStr, lastClosedTrade.exitTime)
-          : undefined;
+        // A profitable trade ends trading for the day
+        if (lastPnl > 0) {
+          console.info('🛑 Last trade was profitable - no more trades today');
+          return false;
+        }
 
-        const isValidReEntry = validateReEntry(
-          signal,
+        // Two losing trades in a row end trading for the day
+        if (todayTrades.length >= 2) {
+          console.info('🛑 Two consecutive losing trades today - no more trades today');
+          return false;
+        }
+
+        // After one loss: price must close back inside the box, then cross out again
+        if (!lastClosedTrade.exitTime) {
+          console.info('❌ Re-entry after loss rejected: previous trade has no exit time');
+          return false;
+        }
+
+        const reEntryResult = validateReEntryAfterLoss(
           lastCandle,
           allCandles,
           this.boxData,
-          signalConfig,
-          lastExitTime
+          this.parseExitTime(todayStr, lastClosedTrade.exitTime),
+          this.candleIntervalMs
         );
 
-        if (!isValidReEntry) {
-          console.info('❌ Re-entry validation failed - box boundary not broken again');
+        if (!reEntryResult.isValid) {
+          console.info(`❌ Re-entry after loss rejected: ${reEntryResult.reason}`);
           return false;
         }
+
+        console.info(`✅ Re-entry after loss: ${reEntryResult.reason}`);
       }
     } else if (this.boxData) {
       // FIRST TRADE: No previous trades today - but still need to validate fresh breakout!

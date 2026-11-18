@@ -4,6 +4,10 @@
  */
 
 require('dotenv').config();
+
+// All market times (box window, EOD exit) are interpreted in the process's
+// local timezone. Pin it to IST so a UTC server behaves the same as a laptop.
+process.env.TZ = process.env.TZ || 'Asia/Kolkata';
 const express = require('express');
 const bodyParser = require('body-parser');
 const { KiteConnect, KiteTicker } = require('kiteconnect');

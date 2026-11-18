@@ -114,13 +114,19 @@ export async function computeBoxForToday(
     }
     
     // Parse candles and find high/low
-    const df: any[] = candles.map((c: any) => ({
-      date: new Date(c[0] || c.date || c.time),
-      open: c[1] || c.open,
-      high: c[2] || c.high,
-      low: c[3] || c.low,
-      close: c[4] || c.close
-    }));
+    // Kite includes the candle stamped exactly at `to`, which belongs after the
+    // box window - keep only candles that start inside [boxStart, boxEnd)
+    const df: any[] = candles
+      .map((c: any) => ({
+        date: new Date(c[0] || c.date || c.time),
+        open: c[1] || c.open,
+        high: c[2] || c.high,
+        low: c[3] || c.low,
+        close: c[4] || c.close
+      }))
+      .filter((c: any) => c.date >= fromDt && c.date < toDt);
+
+    console.info(`Box uses ${df.length} candle(s) starting ${config.boxStart} to before ${config.boxEnd}`);
     
     let h = -Infinity;
     let l = Infinity;

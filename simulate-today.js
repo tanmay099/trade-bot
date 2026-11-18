@@ -113,8 +113,8 @@ function findOptionToken(symbol) {
 // Detect signal per candle (mirrors detector.ts:detectSignal)
 function detectSignal(candle, boxHigh, boxLow) {
   const { open, close } = candle;
-  if (close > boxHigh + CFG.BOX_MARGIN && close > open) return 'BULL';
-  if (close < boxLow  - CFG.BOX_MARGIN && close < open) return 'BEAR';
+  if (open <= boxHigh && close > boxHigh + CFG.BOX_MARGIN) return 'BULL';
+  if (open >= boxLow  && close < boxLow  - CFG.BOX_MARGIN) return 'BEAR';
   return null;
 }
 
@@ -380,6 +380,14 @@ async function main() {
         `Float P/L: ${pnl(floatPnl)}  SL: ${r('₹' + activeTrade.sl.toFixed(2))}`
       );
       continue;
+    }
+
+    // Stop for the day after a profitable trade or two losing trades
+    const lastClosed = closedTrades[closedTrades.length - 1];
+    if (lastClosed && (lastClosed.pnlAmt > 0 || closedTrades.length >= 2)) {
+      const why = lastClosed.pnlAmt > 0 ? 'last trade was profitable' : 'two consecutive losses';
+      console.log(`  ${timeStr}  ${y('🛑 TRADING STOPPED')} — ${why}`);
+      break;
     }
 
     // No active trade — look for signal
