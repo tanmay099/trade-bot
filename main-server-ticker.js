@@ -219,10 +219,12 @@ const TRADING_CONFIG = {
   
   // Risk management
   slBuffer: Number(process.env.SL_BUFFER || '20'),
-  targetMin: Number(process.env.TARGET_MIN || '40'),
+  targetMin: Number(process.env.TARGET_MIN || '37'),
   trailingStopLoss: {
     profitThreshold: Number(process.env.TRAILING_SL_PROFIT_THRESHOLD || '20'),
-    newSLDistance: Number(process.env.TRAILING_SL_NEW_DISTANCE || '10')
+    newSLDistance: Number(process.env.TRAILING_SL_NEW_DISTANCE || '10'),
+    lockProfitThreshold: Number(process.env.TRAILING_SL_LOCK_THRESHOLD || '30'),
+    lockProfitPoints: Number(process.env.TRAILING_SL_LOCK_POINTS || '5')
   },
   
   // Timing

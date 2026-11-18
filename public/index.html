@@ -1376,7 +1376,7 @@
         </div>
         <div class="config-row">
           <span class="config-label">TRAIL</span>
-          <span class="config-value">${trail ? `${trail.profitThreshold}→${trail.newSLDistance}` : '—'}</span>
+          <span class="config-value">${trail ? `${trail.profitThreshold}→${trail.newSLDistance}` + (trail.lockProfitThreshold ? `, ${trail.lockProfitThreshold}→+${trail.lockProfitPoints}` : '') : '—'}</span>
         </div>
       `;
     };

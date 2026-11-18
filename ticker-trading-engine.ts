@@ -81,6 +81,8 @@ export interface TradingConfig {
   trailingStopLoss?: {
     profitThreshold: number;
     newSLDistance: number;
+    lockProfitThreshold?: number;
+    lockProfitPoints?: number;
   };
   
   // Timing

@@ -15,6 +15,8 @@ export interface MonitorConfig {
   trailingSL?: {
     profitThreshold: number;    // Points of profit to trigger trailing (default: 20)
     newSLDistance: number;      // New SL distance after trailing (default: 10)
+    lockProfitThreshold?: number; // Points of profit to lock in profit (default: 30)
+    lockProfitPoints?: number;    // SL moves to entry + this once locked (default: 5)
   } | undefined;
 }
 
@@ -36,6 +38,7 @@ interface MonitorState {
   initialTarget: number;       // Original target at entry
   isBullTrade: boolean;
   slModified: boolean;
+  profitLocked: boolean;       // Stage 2: SL moved above entry
   isActive: boolean;
   startTime: number;
 }
@@ -75,6 +78,7 @@ export class TickerPositionMonitor {
       initialTarget: 0,
       isBullTrade: true,
       slModified: false,
+      profitLocked: false,
       isActive: false,
       startTime: 0
     };
@@ -104,12 +108,15 @@ export class TickerPositionMonitor {
       initialTarget: target,
       isBullTrade,
       slModified: false,
+      profitLocked: false,
       isActive: true,
       startTime: Date.now() / 1000
     };
 
     const profitThreshold = this.monitorConfig.trailingSL?.profitThreshold ?? 20;
     const newSLDistance = this.monitorConfig.trailingSL?.newSLDistance ?? 10;
+    const lockProfitThreshold = this.monitorConfig.trailingSL?.lockProfitThreshold ?? 30;
+    const lockProfitPoints = this.monitorConfig.trailingSL?.lockProfitPoints ?? 5;
 
     console.info(
       `👁️ [TICKER] Monitoring ${tradingsymbol}\n` +
@@ -118,7 +125,8 @@ export class TickerPositionMonitor {
       `   Initial SL: ₹${this.state.currentStopLoss.toFixed(2)}\n` +
       `   Target: ₹${target.toFixed(2)}\n` +
       `   Type: ${isBullTrade ? 'BULL' : 'BEAR'}\n` +
-      `   Trailing SL: ${profitThreshold}pts profit → ${newSLDistance}pts SL\n` +
+      `   Trailing SL: ${profitThreshold}pts profit → SL +${newSLDistance}pts | ` +
+      `${lockProfitThreshold}pts profit → SL = entry +${lockProfitPoints}pts\n` +
       `   Mode: WebSocket Streaming 🔌`
     );
 
@@ -154,6 +162,8 @@ export class TickerPositionMonitor {
     const profitLoss = ltp - this.state.entryPrice;
     const profitThreshold = this.monitorConfig.trailingSL?.profitThreshold ?? 20;
     const newSLDistance = this.monitorConfig.trailingSL?.newSLDistance ?? 10;
+    const lockProfitThreshold = this.monitorConfig.trailingSL?.lockProfitThreshold ?? 30;
+    const lockProfitPoints = this.monitorConfig.trailingSL?.lockProfitPoints ?? 5;
 
     // Log current status (throttled to avoid spam)
     this.logStatus(ltp, profitLoss);
@@ -162,18 +172,34 @@ export class TickerPositionMonitor {
     this.broadcastPnL(ltp, profitLoss);
 
     // TRAILING STOP LOSS LOGIC
+    // Stage 1 (1:1, +20pts): SL tightens from entry − 20 to entry − 10
     if (!this.state.slModified && profitLoss >= profitThreshold) {
-    const newStopLoss = this.state.currentStopLoss + newSLDistance;  // ✅ old SL + 10
+      const newStopLoss = this.state.currentStopLoss + newSLDistance;
 
       console.info(
         `\n🔄 TRAILING STOP LOSS ACTIVATED!\n` +
         `   Profit: ₹${profitLoss.toFixed(2)} >= Threshold: ₹${profitThreshold.toFixed(2)}\n` +
-        `   Modifying SL: ₹${this.state.currentStopLoss.toFixed(2)} → ₹${newStopLoss.toFixed(2)}\n` +
-        `   Locking in minimum profit: ₹${newSLDistance.toFixed(2)}\n`
+        `   Modifying SL: ₹${this.state.currentStopLoss.toFixed(2)} → ₹${newStopLoss.toFixed(2)}\n`
       );
 
       this.state.currentStopLoss = newStopLoss;
       this.state.slModified = true;
+    }
+
+    // Stage 2 (1:1.5, +30pts): SL moves to entry + 5 to lock in profit
+    if (!this.state.profitLocked && profitLoss >= lockProfitThreshold) {
+      const newStopLoss = Math.max(this.state.currentStopLoss, this.state.entryPrice + lockProfitPoints);
+
+      console.info(
+        `\n🔒 PROFIT LOCKED!\n` +
+        `   Profit: ₹${profitLoss.toFixed(2)} >= Threshold: ₹${lockProfitThreshold.toFixed(2)}\n` +
+        `   Modifying SL: ₹${this.state.currentStopLoss.toFixed(2)} → ₹${newStopLoss.toFixed(2)}\n` +
+        `   Locking in minimum profit: ₹${(newStopLoss - this.state.entryPrice).toFixed(2)}\n`
+      );
+
+      this.state.currentStopLoss = newStopLoss;
+      this.state.slModified = true;
+      this.state.profitLocked = true;
     }
 
     // Check for SL or Target hit

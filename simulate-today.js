@@ -42,7 +42,7 @@ const CFG = {
   BOX_START_H: 9, BOX_START_M: 15,
   BOX_END_H:   9, BOX_END_M:   30,
   SL_BUFFER:    Number(process.env.SL_BUFFER   || 20),
-  TARGET_MIN:   Number(process.env.TARGET_MIN  || 30),
+  TARGET_MIN:   Number(process.env.TARGET_MIN  || 37),
   BOX_MARGIN:   Number(process.env.BOX_BREAK_MARGIN || 0),
   LOT_SIZE:     75,             // NIFTY lot size
   LOT_MULT:     Number(process.env.LOT_MULTIPLIER || 1),
@@ -52,6 +52,8 @@ const CFG = {
   EOD_H: 15, EOD_M: 20,
   TRAILING_PROFIT_THRESHOLD: Number(process.env.TRAILING_SL_PROFIT_THRESHOLD || 20),
   TRAILING_NEW_SL_DISTANCE:  Number(process.env.TRAILING_SL_NEW_DISTANCE     || 10),
+  TRAILING_LOCK_THRESHOLD:   Number(process.env.TRAILING_SL_LOCK_THRESHOLD   || 30),
+  TRAILING_LOCK_POINTS:      Number(process.env.TRAILING_SL_LOCK_POINTS      || 5),
 };
 
 const TODAY_STR = new Date().toISOString().slice(0, 10);
@@ -241,7 +243,7 @@ async function main() {
   const expiry = nearestTuesdayExpiry(new Date());
 
   // Simulation state
-  let activeTrade = null;   // { signal, symbol, entry, sl, target, qty, entryCandle, trailMoved }
+  let activeTrade = null;   // { signal, symbol, entry, sl, target, qty, entryCandle, trailMoved, profitLocked }
   let closedTrades = [];    // array of closed trade summaries
   let lastExitCandleIdx = -1;
 
@@ -282,6 +284,7 @@ async function main() {
       entryCandle, entryTime: hhmm(entryCandle.date),
       entryIdx: candleIdx,
       trailMoved: false,
+      profitLocked: false,
       entrySpot: spot,
     };
   }
@@ -336,12 +339,21 @@ async function main() {
       const deltaApprox = 0.85; // deep ITM delta ≈ 0.85
       const optionLTP = activeTrade.entry + (indexMove * deltaApprox);
 
-      // Trailing SL
+      // Trailing SL — stage 1 (1:1): SL tightens by TRAILING_NEW_SL_DISTANCE (entry − 20 → entry − 10)
       if (!activeTrade.trailMoved && (optionLTP - activeTrade.entry) >= CFG.TRAILING_PROFIT_THRESHOLD) {
-        const newSL = optionLTP - CFG.TRAILING_NEW_SL_DISTANCE;
+        const newSL = activeTrade.sl + CFG.TRAILING_NEW_SL_DISTANCE;
         console.log(`  ${timeStr}  ${m('⟳ Trailing SL:')} ₹${activeTrade.sl.toFixed(2)} → ₹${newSL.toFixed(2)}`);
         activeTrade.sl = newSL;
         activeTrade.trailMoved = true;
+      }
+
+      // Trailing SL — stage 2 (1:1.5): SL moves to entry + TRAILING_LOCK_POINTS
+      if (!activeTrade.profitLocked && (optionLTP - activeTrade.entry) >= CFG.TRAILING_LOCK_THRESHOLD) {
+        const newSL = Math.max(activeTrade.sl, activeTrade.entry + CFG.TRAILING_LOCK_POINTS);
+        console.log(`  ${timeStr}  ${m('🔒 Profit locked:')} ₹${activeTrade.sl.toFixed(2)} → ₹${newSL.toFixed(2)}`);
+        activeTrade.sl = newSL;
+        activeTrade.trailMoved = true;
+        activeTrade.profitLocked = true;
       }
 
       // SL check
