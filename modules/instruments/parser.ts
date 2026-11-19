@@ -40,32 +40,55 @@ function splitCSVLine(line: string): string[] {
 }
 
 /**
- * Parses CSV text into array of instrument objects
+ * Builds a filter that keeps only the rows the strategy uses: the index row
+ * itself (e.g. 'NIFTY 50') and the NFO contracts of its underlying ('NIFTY').
+ * Kite's full dump is ~130k rows (~90 MB in memory); this keeps ~2k.
  */
-export function parseCSV(csvText: string): Instrument[] {
+export function indexInstrumentFilter(
+  indexSymbol: string
+): (row: Record<string, any>) => boolean {
+  const underlying = indexSymbol.split(' ')[0] ?? indexSymbol;
+  return (row) =>
+    String(row['tradingsymbol'] ?? '') === indexSymbol ||
+    (String(row['exchange'] ?? '') === 'NFO' && String(row['name'] ?? '') === underlying);
+}
+
+/**
+ * Parses CSV text into array of instrument objects.
+ * Rows failing `keep` are dropped as they are parsed, so the full set is never held.
+ */
+export function parseCSV(
+  csvText: string,
+  keep?: (row: Instrument) => boolean
+): Instrument[] {
   const lines: string[] = csvText.split(/\r?\n/).filter((l: string) => l.trim() !== '');
   if (lines.length === 0) return [];
   
   const headers = splitCSVLine(lines[0] || '');
-  return lines.slice(1).map((line: string) => {
-    const vals = splitCSVLine(line);
+  const rows: Instrument[] = [];
+  for (let n = 1; n < lines.length; n++) {
+    const vals = splitCSVLine(lines[n] ?? '');
     const obj: Instrument = {};
     for (let i = 0; i < headers.length; i++) {
       const rawKey = headers[i] ?? `col${i}`;
       const key = String(rawKey).trim();
       obj[key] = vals[i] !== undefined ? String(vals[i]) : '';
     }
-    return obj;
-  });
+    if (!keep || keep(obj)) rows.push(obj);
+  }
+  return rows;
 }
 
 /**
  * Loads instruments from CSV file
  */
-export function loadInstruments(filePath: string): Instrument[] {
+export function loadInstruments(
+  filePath: string,
+  keep?: (row: Instrument) => boolean
+): Instrument[] {
   try {
     const instrumentsCsv = readFileSync(resolve(filePath), 'utf8');
-    return parseCSV(instrumentsCsv);
+    return parseCSV(instrumentsCsv, keep);
   } catch (e: any) {
     console.warn('Could not read instruments.csv:', e?.message ?? e);
     return [];
@@ -241,11 +264,13 @@ export function isInstrumentsFileStale(filePath: string): boolean {
  *
  * @param kite  An authenticated KiteConnect instance
  * @param filePath  Path to write the instruments CSV (e.g. 'instruments.csv')
+ * @param keep  Optional row filter; only matching rows are saved and returned
  * @returns The parsed Instrument[] array
  */
 export async function downloadAndSaveInstruments(
   kite: any,
-  filePath: string
+  filePath: string,
+  keep?: (row: Record<string, any>) => boolean
 ): Promise<Instrument[]> {
   console.info('📥 Downloading latest instruments from Kite API...');
 
@@ -255,7 +280,7 @@ export async function downloadAndSaveInstruments(
   try {
     const nse = await kite.getInstruments('NSE');
     if (Array.isArray(nse)) {
-      allInstruments = allInstruments.concat(nse);
+      allInstruments = allInstruments.concat(keep ? nse.filter(keep) : nse);
       console.info(`  ✅ NSE: ${nse.length} instruments`);
     }
   } catch (e: any) {
@@ -266,7 +291,7 @@ export async function downloadAndSaveInstruments(
   try {
     const nfo = await kite.getInstruments('NFO');
     if (Array.isArray(nfo)) {
-      allInstruments = allInstruments.concat(nfo);
+      allInstruments = allInstruments.concat(keep ? nfo.filter(keep) : nfo);
       console.info(`  ✅ NFO: ${nfo.length} instruments`);
     }
   } catch (e: any) {
@@ -275,7 +300,7 @@ export async function downloadAndSaveInstruments(
 
   if (allInstruments.length === 0) {
     console.error('❌ No instruments downloaded — falling back to existing CSV');
-    return loadInstruments(filePath);
+    return loadInstruments(filePath, keep);
   }
 
   // Convert to CSV and write
@@ -298,15 +323,17 @@ export async function downloadAndSaveInstruments(
  *
  * @param kite  An authenticated KiteConnect instance
  * @param filePath  Path to the instruments CSV file
+ * @param keep  Optional row filter (see indexInstrumentFilter)
  * @returns The parsed Instrument[] array
  */
 export async function ensureFreshInstruments(
   kite: any,
-  filePath: string
+  filePath: string,
+  keep?: (row: Record<string, any>) => boolean
 ): Promise<Instrument[]> {
   if (isInstrumentsFileStale(filePath)) {
-    return downloadAndSaveInstruments(kite, filePath);
+    return downloadAndSaveInstruments(kite, filePath, keep);
   }
   console.info('✅ instruments.csv is already up-to-date for today');
-  return loadInstruments(filePath);
+  return loadInstruments(filePath, keep);
 }

@@ -9,6 +9,7 @@ import { exec } from 'child_process';
 import {
   loadInstruments,
   ensureFreshInstruments,
+  indexInstrumentFilter,
   findIndexRow,
   findOptionInstrument,
   nearestWeeklyExpiry,
@@ -246,8 +247,13 @@ export class TickerTradingEngine extends EventEmitter {
   async initialize(): Promise<void> {
     console.info('🚀 Initializing Ticker-Based Trading Engine...');
 
-    // Load instruments — auto-download from Kite API if stale (not from today)
-    this.instruments = await ensureFreshInstruments(this.kite, this.config.instrumentsFile);
+    // Load instruments — auto-download from Kite API if stale (not from today).
+    // Only the index and its option contracts are kept to save memory.
+    this.instruments = await ensureFreshInstruments(
+      this.kite,
+      this.config.instrumentsFile,
+      indexInstrumentFilter(this.config.indexSymbol)
+    );
     console.info(`📊 Loaded ${this.instruments.length} instruments`);
 
     // Load today's historical candles BEFORE loading box
