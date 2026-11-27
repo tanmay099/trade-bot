@@ -42,12 +42,22 @@ import {
 import {
   getSpotLTP,
   getOptionLTP,
-  placeBuyOrder,
+  placeLimitBuyOrder,
+  getOrderStatus,
+  roundToTick,
   calculateStrikeAndType,
   calculateLevels,
   OrderConfig,
   isPaperTradeMode
 } from './modules/orders/executor';
+import {
+  PendingEntry,
+  savePendingEntry,
+  loadPendingEntry,
+  clearPendingEntry,
+  cancelAndGetFill,
+  waitForEntryFill
+} from './modules/orders/limit-entry';
 import {
   getTickerManager,
   TickerManager,
@@ -86,6 +96,8 @@ export interface TradingConfig {
   // Risk management
   slBuffer: number;
   targetMin: number;
+  entryDiscount: number;      // Entry BUY limit = option's signal-candle close − this
+  entryCancelAbove: number;   // Cancel the unfilled entry if option LTP reaches close + this
   trailingStopLoss?: {
     profitThreshold: number;
     newSLDistance: number;
@@ -100,6 +112,7 @@ export interface TradingConfig {
   // Files
   tradesFile: string;
   currentTradeFile: string;
+  pendingEntryFile: string;
   
   // Order settings
   exchange: string;
@@ -140,6 +153,7 @@ export class TickerTradingEngine extends EventEmitter {
   private lastTradeDate: string | null = null;
   private lastTradeCandleTime: string | null = null;
   private activeMonitor: TickerPositionMonitor | null = null;
+  private entryPending: boolean = false;
   private isRunning: boolean = false;
   
   private state: TickerEngineState = {
@@ -675,6 +689,12 @@ export class TickerTradingEngine extends EventEmitter {
       return false;
     }
 
+    // An entry order is still waiting to fill
+    if (this.entryPending) {
+      console.info('⚠️ Entry order still pending - ignoring new signal');
+      return false;
+    }
+
     // Check if there's already an active trade
     const currentTrade = loadCurrentTrade(tradeConfig.currentTradeFile);
     if (currentTrade && currentTrade.status === 'OPEN') {
@@ -869,8 +889,6 @@ export class TickerTradingEngine extends EventEmitter {
         return false;
       }
 
-      console.info(`📤 Placing BUY order: ${optTradingsymbol} x ${qty}`);
-
       const orderConfig: OrderConfig = {
         exchange: this.config.exchange,
         product: this.config.product,
@@ -878,32 +896,101 @@ export class TickerTradingEngine extends EventEmitter {
         variety: this.config.variety
       };
 
-      // Place order
-      const orderResp = await placeBuyOrder(this.kite, optRow, qty, orderConfig);
-      console.info('✅ Order response:', orderResp);
-
-      const orderId = orderResp?.order_id || orderResp?.orderId || undefined;
-
-      // Wait for order execution
-      await new Promise<void>(r => setTimeout(r, 1000));
-
-      // Subscribe to option for real-time price and wait for first tick
-      this.tickerManager.subscribeBySymbol(optTradingsymbol, optToken, 'full');
-      
-      // Wait for fill price from ticker
-      let fillPrice: number;
-      try {
-        fillPrice = await this.tickerManager.waitForPrice(optToken, 5000);
-      } catch (e) {
-        // Fallback to API
-        const apiPrice = await getOptionLTP(this.kite, optTradingsymbol);
-        if (!apiPrice) {
-          console.warn('⚠️ Could not fetch entry price');
+      // Entry price: the option's own close for the signal candle, minus the discount
+      let optionClose = breakoutCandle
+        ? await this.getOptionCandleClose(optToken, breakoutCandle.date)
+        : null;
+      if (optionClose === null) {
+        optionClose = await getOptionLTP(this.kite, optTradingsymbol);
+        if (!optionClose) {
+          console.warn('❌ Could not get option price for entry');
           return false;
         }
-        fillPrice = apiPrice;
+        console.warn(`⚠️ Option candle close unavailable - using LTP ₹${optionClose.toFixed(2)}`);
       }
 
+      const limitPrice = roundToTick(optionClose - this.config.entryDiscount);
+      const cancelAbove = roundToTick(optionClose + this.config.entryCancelAbove);
+
+      console.info(
+        `📤 Placing BUY LIMIT: ${optTradingsymbol} x ${qty} @ ₹${limitPrice.toFixed(2)} ` +
+        `(option close ₹${optionClose.toFixed(2)} − ${this.config.entryDiscount}) | ` +
+        `cancel if LTP reaches ₹${cancelAbove.toFixed(2)}`
+      );
+
+      const tradeReason = this.buildTradeReason(signal, breakoutCandle, isReEntry, priceReturnedToBox, returnToBoxCandle);
+
+      this.entryPending = true;
+      let fill;
+      try {
+        const orderResp = await placeLimitBuyOrder(this.kite, optRow, qty, limitPrice, orderConfig);
+        const orderId: string | undefined = orderResp?.order_id || orderResp?.orderId || undefined;
+        if (!orderId) {
+          console.error('❌ Entry order returned no order id');
+          return false;
+        }
+
+        const pending: PendingEntry = {
+          date: dateOnlyString(new Date()),
+          orderId,
+          signal: signal ?? '',
+          tradingsymbol: optTradingsymbol,
+          instrumentToken: optToken,
+          strike,
+          optionType,
+          quantity: qty,
+          limitPrice,
+          cancelAbove,
+          paperTrade: isPaperTradeMode(),
+          tradeReason
+        };
+        savePendingEntry(this.config.pendingEntryFile, pending);
+
+        fill = await waitForEntryFill(this.kite, this.tickerManager, pending, {
+          variety: this.config.variety,
+          isMarketClosed: () => isMarketClosed(this.config.marketCloseTime),
+          shouldAbort: () => !this.isRunning
+        });
+        clearPendingEntry(this.config.pendingEntryFile);
+
+        if (!fill) {
+          console.info(`⏹️ Entry order ${orderId} not filled - no trade`);
+          notify('Entry Cancelled', `${optTradingsymbol} limit ₹${limitPrice.toFixed(2)} not filled`);
+          return false;
+        }
+
+        if (fill.quantity < qty) {
+          console.warn(`⚠️ Partial fill: ${fill.quantity}/${qty}`);
+        }
+        return this.openPosition(signal, optTradingsymbol, optToken, strike, optionType, fill.quantity, fill.price, orderId, tradeReason, tradeConfig, orderConfig, breakoutCandle);
+      } finally {
+        this.entryPending = false;
+      }
+    } catch (e: any) {
+      console.error('❌ Failed to execute trade:', e?.message ?? e);
+      notify('Trade Failed', e?.message ?? 'Unknown error — check terminal');
+      return false;
+    }
+  }
+
+  /**
+   * Records the filled entry and starts position monitoring.
+   */
+  private openPosition(
+    signal: Exclude<SignalType, null>,
+    optTradingsymbol: string,
+    optToken: number,
+    strike: number,
+    optionType: string,
+    qty: number,
+    fillPrice: number,
+    orderId: string | undefined,
+    tradeReason: TradeReason | undefined,
+    tradeConfig: TradeConfig,
+    orderConfig: OrderConfig,
+    breakoutCandle?: Candle
+  ): boolean {
+    try {
       console.info(`💰 Entry price: ₹${fillPrice.toFixed(2)}`);
 
       // Calculate SL and Target
@@ -916,37 +1003,6 @@ export class TickerTradingEngine extends EventEmitter {
       console.info(
         `📊 ${signal} Trade | Entry=₹${fillPrice.toFixed(2)} | SL=₹${stopLoss.toFixed(2)} | Target=₹${target.toFixed(2)}`
       );
-
-      // Build trade reason
-      let tradeReason: TradeReason | undefined;
-      if (breakoutCandle && this.boxData) {
-        tradeReason = {
-          breakoutCandle: {
-            date: breakoutCandle.date.toISOString(),
-            open: breakoutCandle.open,
-            high: breakoutCandle.high,
-            low: breakoutCandle.low,
-            close: breakoutCandle.close
-          },
-          boxAtEntry: {
-            boxHigh: this.boxData.boxHigh ?? 0,
-            boxLow: this.boxData.boxLow ?? 0
-          },
-          breakoutDirection: signal === 'BULL' ? 'ABOVE' : 'BELOW',
-          isReEntry,
-          priceReturnedToBox,
-          // Ensure returnToBoxCandle matches TradeReason type (provide safe default when undefined)
-          returnToBoxCandle: returnToBoxCandle ? {
-            date: returnToBoxCandle.date.toISOString(),
-            close: returnToBoxCandle.close
-          } : {
-            date: '',
-            close: 0
-          }
-        };
-      } else {
-        tradeReason = undefined;
-      }
 
       // Record trade entry with trade reason
       const trade = recordTradeEntry(
@@ -1027,6 +1083,126 @@ export class TickerTradingEngine extends EventEmitter {
       console.error('❌ Failed to execute trade:', e?.message ?? e);
       notify('Trade Failed', e?.message ?? 'Unknown error — check terminal');
       return false;
+    }
+  }
+
+  /**
+   * Close of the option's own candle that started at `candleStart`, from Kite
+   * historical data. Retries briefly because the just-closed candle can take a
+   * few seconds to appear. Returns null if it never does.
+   */
+  private async getOptionCandleClose(token: number, candleStart: Date): Promise<number | null> {
+    const candleEnd = new Date(candleStart.getTime() + this.candleIntervalMs);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const raw = await this.kite.getHistoricalData(token, this.config.interval, candleStart, candleEnd);
+        const candle = parseCandles(Array.isArray(raw) ? raw : [])
+          .find(c => c.date.getTime() === candleStart.getTime());
+        if (candle && candle.close > 0) {
+          console.info(`🕯️ Option candle ${candleStart.toTimeString().slice(0, 5)} close: ₹${candle.close.toFixed(2)}`);
+          return candle.close;
+        }
+      } catch (e: any) {
+        console.warn(`⚠️ Option candle fetch failed (attempt ${attempt}): ${e?.message ?? e}`);
+      }
+      await new Promise<void>(r => setTimeout(r, 2000));
+    }
+    return null;
+  }
+
+  private buildTradeReason(
+    signal: SignalType,
+    breakoutCandle: Candle | undefined,
+    isReEntry: boolean,
+    priceReturnedToBox: boolean,
+    returnToBoxCandle: Candle | undefined
+  ): TradeReason | undefined {
+    if (!breakoutCandle || !this.boxData) return undefined;
+    return {
+      breakoutCandle: {
+        date: breakoutCandle.date.toISOString(),
+        open: breakoutCandle.open,
+        high: breakoutCandle.high,
+        low: breakoutCandle.low,
+        close: breakoutCandle.close
+      },
+      boxAtEntry: {
+        boxHigh: this.boxData.boxHigh ?? 0,
+        boxLow: this.boxData.boxLow ?? 0
+      },
+      breakoutDirection: signal === 'BULL' ? 'ABOVE' : 'BELOW',
+      isReEntry,
+      priceReturnedToBox,
+      returnToBoxCandle: returnToBoxCandle ? {
+        date: returnToBoxCandle.date.toISOString(),
+        close: returnToBoxCandle.close
+      } : {
+        date: '',
+        close: 0
+      }
+    };
+  }
+
+  /**
+   * Handles an entry order left behind by a restart (pending_entry.json).
+   * Cancels it at Kite if still open; if any quantity filled, records the
+   * trade so the normal resume flow picks it up and monitors it.
+   */
+  async reconcilePendingEntry(): Promise<void> {
+    const file = this.config.pendingEntryFile;
+    const pending = loadPendingEntry(file);
+    if (!pending) return;
+
+    console.warn(`⚠️ Found pending entry order ${pending.orderId} (${pending.tradingsymbol}) from before restart`);
+
+    // DAY orders expire at market close, so an old file has nothing left to cancel
+    if (pending.date !== dateOnlyString(new Date())) {
+      clearPendingEntry(file);
+      console.info(`🧹 Pending entry is from ${pending.date} - discarded`);
+      return;
+    }
+
+    if (pending.paperTrade) {
+      clearPendingEntry(file);
+      console.info('📝 Paper entry order discarded');
+      return;
+    }
+
+    try {
+      let fill: { quantity: number; price: number } | null = null;
+      const status = await getOrderStatus(this.kite, pending.orderId);
+      if (status?.status === 'COMPLETE' || status?.status === 'CANCELLED' || status?.status === 'REJECTED') {
+        if (status.filledQuantity > 0) fill = { quantity: status.filledQuantity, price: status.averagePrice };
+      } else {
+        fill = await cancelAndGetFill(this.kite, this.config.variety, pending.orderId);
+      }
+
+      if (fill) {
+        const { stopLoss, target } = calculateLevels(fill.price, this.config.slBuffer, this.config.targetMin);
+        console.warn(
+          `⚠️ Pending entry had filled ${fill.quantity} @ ₹${fill.price.toFixed(2)} - recording trade so it gets monitored`
+        );
+        recordTradeEntry(
+          pending.signal,
+          pending.tradingsymbol,
+          pending.strike,
+          pending.optionType,
+          fill.quantity,
+          fill.price,
+          stopLoss,
+          target,
+          { tradesFile: this.config.tradesFile, currentTradeFile: this.config.currentTradeFile },
+          pending.orderId,
+          pending.tradeReason,
+          false
+        );
+      } else {
+        console.info(`✅ Pending entry order ${pending.orderId} had not filled - cancelled`);
+      }
+      clearPendingEntry(file);
+    } catch (e: any) {
+      // Keep the file so the next restart retries
+      console.error(`❌ Could not reconcile pending entry ${pending.orderId}: ${e?.message ?? e} - check Kite manually`);
     }
   }
 

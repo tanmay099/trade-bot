@@ -126,8 +126,8 @@ const LIMIT_SLIP_PCT = Number(process.env.LIMIT_SLIP_PCT || 0.02); // 2% default
 /**
  * Rounds a price to the nearest valid NFO tick (0.05 for options).
  */
-function roundToTick(price: number, tick = 0.05): number {
-  return Math.round(price / tick) * tick;
+export function roundToTick(price: number, tick = 0.05): number {
+  return Number((Math.round(price / tick) * tick).toFixed(2));
 }
 
 /**
@@ -205,6 +205,88 @@ export async function placeBuyOrder(
     const err: any = e;
     console.error('❌ Order placement failed:', err?.message ?? err);
     throw e;
+  }
+}
+
+/**
+ * Places a BUY limit order at an exact price (or simulates in paper trade mode).
+ * Unlike placeBuyOrder this does not chase LTP: the order rests in the book
+ * until the price comes down to `price`.
+ */
+export async function placeLimitBuyOrder(
+  kite: any,
+  instrument: Instrument,
+  quantity: number,
+  price: number,
+  config: OrderConfig
+): Promise<OrderResponse> {
+  const tradingsymbol = instrument['tradingsymbol'];
+  if (!tradingsymbol) throw new Error('Instrument is missing tradingsymbol');
+  const exchange = instrument['exchange'] || config.exchange;
+  const limitPrice = roundToTick(price);
+
+  if (paperTradeMode) {
+    const paperId = generatePaperOrderId();
+    console.info('\n' + '='.repeat(60));
+    console.info('📝 PAPER TRADE - BUY LIMIT ORDER SIMULATED');
+    console.info('='.repeat(60));
+    console.info(`  Order ID:     ${paperId}`);
+    console.info(`  Symbol:       ${tradingsymbol}`);
+    console.info(`  Quantity:     ${quantity}`);
+    console.info(`  Limit Price:  ₹${limitPrice.toFixed(2)}`);
+    console.info('='.repeat(60) + '\n');
+
+    return { order_id: paperId, orderId: paperId, status: 'OPEN', paper_trade: true };
+  }
+
+  const orderParams = {
+    exchange,
+    tradingsymbol,
+    transaction_type: kite.TRANSACTION_TYPE_BUY || 'BUY',
+    quantity: Number(quantity),
+    price: limitPrice,
+    order_type: kite.ORDER_TYPE_LIMIT || 'LIMIT',
+    product: config.product,
+    validity: config.validity,
+  };
+
+  const response = await kite.placeOrder(config.variety, orderParams);
+  console.info(`✅ BUY LIMIT order placed: ${tradingsymbol} x ${quantity} @ ₹${limitPrice.toFixed(2)}`);
+  return response;
+}
+
+export interface OrderStatus {
+  status: string;            // COMPLETE, OPEN, CANCELLED, REJECTED, ...
+  filledQuantity: number;
+  averagePrice: number;
+  statusMessage: string;
+}
+
+/**
+ * Latest status of a live order from Kite's order history.
+ */
+export async function getOrderStatus(kite: any, orderId: string): Promise<OrderStatus | null> {
+  const history: any[] = await kite.getOrderHistory(orderId);
+  const last = Array.isArray(history) ? history[history.length - 1] : undefined;
+  if (!last) return null;
+  return {
+    status: String(last.status ?? '').toUpperCase(),
+    filledQuantity: Number(last.filled_quantity ?? 0),
+    averagePrice: Number(last.average_price ?? 0),
+    statusMessage: String(last.status_message ?? '')
+  };
+}
+
+/**
+ * Cancels a live order. Errors (e.g. order already complete) are logged, not thrown;
+ * callers should re-check the order status afterwards.
+ */
+export async function cancelOrder(kite: any, variety: string, orderId: string): Promise<void> {
+  try {
+    await kite.cancelOrder(variety, orderId);
+    console.info(`🚫 Order ${orderId} cancelled`);
+  } catch (e: any) {
+    console.warn(`⚠️ Cancel of order ${orderId} failed: ${e?.message ?? e}`);
   }
 }
 

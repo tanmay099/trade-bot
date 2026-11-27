@@ -42,7 +42,9 @@ const CFG = {
   BOX_START_H: 9, BOX_START_M: 15,
   BOX_END_H:   9, BOX_END_M:   30,
   SL_BUFFER:    Number(process.env.SL_BUFFER   || 20),
-  TARGET_MIN:   Number(process.env.TARGET_MIN  || 37),
+  TARGET_MIN:   Number(process.env.TARGET_MIN  || 47),
+  ENTRY_DISCOUNT: Number(process.env.ENTRY_DISCOUNT || 10),  // BUY limit = option close − this
+  ENTRY_CANCEL_ABOVE: Number(process.env.ENTRY_CANCEL_ABOVE || 20), // cancel unfilled entry at option close + this
   BOX_MARGIN:   Number(process.env.BOX_BREAK_MARGIN || 0),
   LOT_SIZE:     75,             // NIFTY lot size
   LOT_MULT:     Number(process.env.LOT_MULTIPLIER || 1),
@@ -246,8 +248,15 @@ async function main() {
   let activeTrade = null;   // { signal, symbol, entry, sl, target, qty, entryCandle, trailMoved, profitLocked }
   let closedTrades = [];    // array of closed trade summaries
   let lastExitCandleIdx = -1;
+  let pendingEntry = null;  // BUY limit waiting to fill: { signal, symbol, ..., signalOpt, signalSpot, limit, cancelAbove }
 
-  function openTrade(signal, spot, entryCandle, candleIdx) {
+  const DELTA = 0.85; // deep ITM delta approximation
+  // Option price estimate at index level `spot`, given a reference option price at `refSpot`.
+  // CE gains when the index rises, PE gains when it falls.
+  const optPriceAt = (signal, refOpt, refSpot, spot) =>
+    refOpt + (signal === 'BULL' ? 1 : -1) * (spot - refSpot) * DELTA;
+
+  function placeEntry(signal, spot, signalCandle) {
     const { strike, optType } = calcStrike(signal, spot);
     const symbol = buildOptionSymbol(strike, optType, expiry);
 
@@ -260,18 +269,38 @@ async function main() {
     const intrinsic = signal === 'BULL'
       ? Math.max(0, spot - strike)
       : Math.max(0, strike - spot);
-    const entryPrice = intrinsic > 0 ? intrinsic : spot * 0.02; // fallback 2% of spot
+    const signalOpt = intrinsic > 0 ? intrinsic : spot * 0.02; // fallback 2% of spot
+    const limit = signalOpt - CFG.ENTRY_DISCOUNT;
+
+    console.log('\n' + '─'.repeat(60));
+    console.log(`  ${signal === 'BULL' ? g('🟢 BULL SIGNAL') : r('🔴 BEAR SIGNAL')} @ ${hhmm(signalCandle.date)}`);
+    console.log('─'.repeat(60));
+    console.log(`  Index Spot:    ₹${spot.toFixed(2)}`);
+    console.log(`  Option:        ${bold(symbol)}${token ? dim(' [token: ' + token + ']') : dim(' [token not found]')}`);
+    console.log(`  Option close:  ₹${signalOpt.toFixed(2)}  ${dim('(intrinsic value proxy)')}`);
+    console.log(`  BUY LIMIT:     ${c('₹' + limit.toFixed(2))}  ${dim('(close − ' + CFG.ENTRY_DISCOUNT + ')')}`);
+    console.log(`  Cancel if:     option reaches ₹${(signalOpt + CFG.ENTRY_CANCEL_ABOVE).toFixed(2)} before filling`);
+    console.log('─'.repeat(60));
+
+    return { signal, symbol, strike, optType, signalOpt, signalSpot: spot, limit, cancelAbove: signalOpt + CFG.ENTRY_CANCEL_ABOVE };
+  }
+
+  function openTrade(p, fillCandle, candleIdx) {
+    const { signal, symbol, strike, optType } = p;
+    const entryPrice = p.limit;
+    // Index level at which the option traded at the limit price
+    const entrySpot = p.signalSpot + (signal === 'BULL' ? 1 : -1) * (entryPrice - p.signalOpt) / DELTA;
+    const entryCandle = fillCandle;
 
     const sl     = entryPrice - CFG.SL_BUFFER;
     const target = entryPrice + CFG.TARGET_MIN;
 
     console.log('\n' + '─'.repeat(60));
-    console.log(`  ${signal === 'BULL' ? g('🟢 BULL SIGNAL') : r('🔴 BEAR SIGNAL')} @ ${hhmm(entryCandle.date)}`);
+    console.log(`  ${signal === 'BULL' ? g('🟢 BULL ENTRY FILLED') : r('🔴 BEAR ENTRY FILLED')} @ ${hhmm(entryCandle.date)}`);
     console.log('─'.repeat(60));
-    console.log(`  Index Spot:    ₹${spot.toFixed(2)}`);
-    console.log(`  Option:        ${bold(symbol)}${token ? dim(' [token: ' + token + ']') : dim(' [token not found]')}`);
+    console.log(`  Option:        ${bold(symbol)}`);
     console.log(`  Strike:        ₹${strike}  (${optType}, ITM by ₹${CFG.ITM_DEPTH})`);
-    console.log(`  Entry Price:   ${c('₹' + entryPrice.toFixed(2))}  ${dim('(intrinsic value proxy)')}`);
+    console.log(`  Entry Price:   ${c('₹' + entryPrice.toFixed(2))}  ${dim('(limit fill)')}`);
     console.log(`  Quantity:      ${qty} (${CFG.LOT_MULT} lots × ${CFG.LOT_SIZE})`);
     console.log(`  Stop Loss:     ${r('₹' + sl.toFixed(2))}  ${dim('(entry − ' + CFG.SL_BUFFER + ')')}`);
     console.log(`  Target:        ${g('₹' + target.toFixed(2))}  ${dim('(entry + ' + CFG.TARGET_MIN + ')')}`);
@@ -285,7 +314,7 @@ async function main() {
       entryIdx: candleIdx,
       trailMoved: false,
       profitLocked: false,
-      entrySpot: spot,
+      entrySpot,
     };
   }
 
@@ -323,6 +352,32 @@ async function main() {
     const cdH = candle.date.getHours(), cdM = candle.date.getMinutes();
     const isEOD = (cdH > CFG.EOD_H) || (cdH === CFG.EOD_H && cdM >= CFG.EOD_M);
 
+    if (pendingEntry && isEOD) {
+      console.log(`  ${timeStr}  ${y('🚫 ENTRY CANCELLED')} — market close, limit ₹${pendingEntry.limit.toFixed(2)} never filled`);
+      pendingEntry = null;
+      break;
+    }
+
+    // Pending BUY limit: fill if the option dipped to the limit, cancel if it ran to close + ENTRY_CANCEL_ABOVE
+    if (pendingEntry) {
+      const pe = pendingEntry;
+      const bestIdx  = pe.signal === 'BULL' ? candle.low  : candle.high; // cheapest option price in the candle
+      const worstIdx = pe.signal === 'BULL' ? candle.high : candle.low;  // dearest option price in the candle
+      const optLow  = optPriceAt(pe.signal, pe.signalOpt, pe.signalSpot, bestIdx);
+      const optHigh = optPriceAt(pe.signal, pe.signalOpt, pe.signalSpot, worstIdx);
+      if (optLow <= pe.limit) {
+        activeTrade = openTrade(pe, candle, i);
+        pendingEntry = null;
+      } else if (optHigh >= pe.cancelAbove) {
+        console.log(`  ${timeStr}  ${y('🚫 ENTRY CANCELLED')} — option ≈₹${optHigh.toFixed(2)} reached cancel level ₹${pe.cancelAbove.toFixed(2)} before filling`);
+        pendingEntry = null;
+        continue;
+      } else {
+        console.log(`  ${timeStr}  ${dim('⏳ Waiting for fill — option low ≈₹' + optLow.toFixed(2) + ' > limit ₹' + pe.limit.toFixed(2))}`);
+        continue;
+      }
+    }
+
     if (activeTrade && isEOD) {
       const exitPrice = candle.close;
       closedTrades.push(closeTrade(activeTrade, exitPrice, 'EOD', candle));
@@ -335,9 +390,7 @@ async function main() {
     // Monitor open trade
     if (activeTrade) {
       // Option price approximation: shift intrinsic by index move
-      const indexMove  = candle.close - activeTrade.entrySpot;
-      const deltaApprox = 0.85; // deep ITM delta ≈ 0.85
-      const optionLTP = activeTrade.entry + (indexMove * deltaApprox);
+      const optionLTP = optPriceAt(activeTrade.signal, activeTrade.entry, activeTrade.entrySpot, candle.close);
 
       // Trailing SL — stage 1 (1:1): SL tightens by TRAILING_NEW_SL_DISTANCE (entry − 20 → entry − 10)
       if (!activeTrade.trailMoved && (optionLTP - activeTrade.entry) >= CFG.TRAILING_PROFIT_THRESHOLD) {
@@ -434,16 +487,15 @@ async function main() {
       }
     }
 
-    // Enter trade
-    activeTrade = openTrade(signal, candle.close, candle, i);
+    // Place the BUY limit; it fills on a later candle (or gets cancelled)
+    pendingEntry = placeEntry(signal, candle.close, candle);
   }
 
   // Still open at end of data
   if (activeTrade) {
     const lastCandle = tradingCandles[tradingCandles.length - 1];
     if (lastCandle) {
-      const indexMove = lastCandle.close - activeTrade.entrySpot;
-      const optionLTP = activeTrade.entry + (indexMove * 0.85);
+      const optionLTP = optPriceAt(activeTrade.signal, activeTrade.entry, activeTrade.entrySpot, lastCandle.close);
       const floatPnl  = (optionLTP - activeTrade.entry) * activeTrade.qty;
       console.log('\n' + '─'.repeat(60));
       console.log(bold('  ⏳ TRADE STILL OPEN (last tick)'));
@@ -493,6 +545,7 @@ async function main() {
   console.log(`\n${bold('── Box Reference ──────────────────────────────────────')}`);
   console.log(`  Box High: ${g('₹' + boxHigh.toFixed(2))}   (break UP with green candle → BUY CE)`);
   console.log(`  Box Low:  ${r('₹' + boxLow.toFixed(2))}   (break DOWN with red candle  → BUY PE)`);
+  console.log(`  Entry:    BUY LIMIT at option close − ${CFG.ENTRY_DISCOUNT} pts`);
   console.log(`  SL:       Entry − ${CFG.SL_BUFFER} pts`);
   console.log(`  Target:   Entry + ${CFG.TARGET_MIN} pts`);
   console.log(dim('  Note: Option prices are delta-approximated (intrinsic + 0.85×index move)'));

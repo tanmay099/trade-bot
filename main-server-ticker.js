@@ -114,6 +114,12 @@ async function resumeOpenTrade() {
       console.warn('⚠️ Could not run stale trade cleanup:', e?.message || e);
     }
 
+    // An entry order left waiting by a restart is cancelled here; if it had
+    // filled, it is recorded as an open trade and resumed below.
+    if (tradingEngine) {
+      await tradingEngine.reconcilePendingEntry();
+    }
+
     const currentTradeFile = TRADING_CONFIG.currentTradeFile;
     const p = path.resolve(currentTradeFile);
 
@@ -223,7 +229,9 @@ const TRADING_CONFIG = {
   
   // Risk management
   slBuffer: Number(process.env.SL_BUFFER || '20'),
-  targetMin: Number(process.env.TARGET_MIN || '37'),
+  targetMin: Number(process.env.TARGET_MIN || '47'),
+  entryDiscount: Number(process.env.ENTRY_DISCOUNT || '10'),
+  entryCancelAbove: Number(process.env.ENTRY_CANCEL_ABOVE || '20'),
   trailingStopLoss: {
     profitThreshold: Number(process.env.TRAILING_SL_PROFIT_THRESHOLD || '20'),
     newSLDistance: Number(process.env.TRAILING_SL_NEW_DISTANCE || '10'),
@@ -238,6 +246,7 @@ const TRADING_CONFIG = {
   // Files
   tradesFile: process.env.TRADES_FILE || 'trades.json',
   currentTradeFile: process.env.CURRENT_TRADE_FILE || 'current_trade.json',
+  pendingEntryFile: process.env.PENDING_ENTRY_FILE || 'pending_entry.json',
   
   // Order settings
   exchange: 'NFO',

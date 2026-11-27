@@ -31,7 +31,7 @@ The bot implements a **NIFTY options box breakout strategy** using Zerodha's Kit
 1. **Login** → Kite OAuth → `accessToken` set → engine starts
 2. **Box computation** (09:15–09:30): Fetches 5-min candles, computes High/Low → saved to `box.json`
 3. **Signal detection** (post 09:30): Each completed candle checked against box levels — BULL if `close > boxHigh` + green candle; BEAR if `close < boxLow` + red candle
-4. **Trade entry**: Buys ITM options (spot ±200 pts rounded to nearest 50) — BULL → CE, BEAR → PE
+4. **Trade entry**: Picks ITM option (spot ±200 pts rounded to nearest 50) — BULL → CE, BEAR → PE. Places a BUY LIMIT at the option's own signal-candle close − `ENTRY_DISCOUNT`; cancels it if the option reaches signal-candle close + `ENTRY_CANCEL_ABOVE` or market close before filling (`modules/orders/limit-entry.ts`). The pending order is saved to `pending_entry.json` and reconciled on restart
 5. **Position monitoring**: `TickerPositionMonitor` watches live ticks for SL/Target/EOD hits
 
 **Module responsibilities:**
@@ -46,6 +46,7 @@ The bot implements a **NIFTY options box breakout strategy** using Zerodha's Kit
 **Key data files (runtime):**
 - `box.json` — Today's box high/low (regenerated each trading day)
 - `current_trade.json` — Active open trade; deleted/cleared on exit
+- `pending_entry.json` — Entry order waiting to fill; cancelled/reconciled on restart
 - `trades.json` — Persistent trade history with P/L
 
 ## Environment Variables
@@ -58,7 +59,9 @@ Key vars from `.env` that drive strategy behavior:
 | `BOX_START` / `BOX_END` | `09:15` / `09:30` | Box formation window |
 | `BOX_BREAK_MARGIN` | `0` | Extra points price must clear box boundary |
 | `SL_BUFFER` | `20` | Stop loss = entry − 20 pts |
-| `TARGET_MIN` | `30` | Target = entry + 30 pts |
+| `TARGET_MIN` | `47` | Target = entry + 47 pts |
+| `ENTRY_DISCOUNT` | `10` | Entry BUY limit = option's signal-candle close − 10 |
+| `ENTRY_CANCEL_ABOVE` | `20` | Cancel the unfilled entry if option reaches signal-candle close + 20 |
 | `LOT_MULTIPLIER` | `2` | Quantity multiplier per lot |
 | `MARKET_CLOSE_TIME` | `15:20` | Force-exit all positions at this time |
 | `INTERVAL` | `5minute` | Candle interval for signal detection |
